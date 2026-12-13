@@ -41,9 +41,9 @@ jobs:
           Write-Host "FileDescription=$($info.FileDescription)"
           Write-Host "FileVersion=$($info.FileVersion)"
           Write-Host "ProductVersion=$($info.ProductVersion)"
-          if ($info.FileVersion -ne '0.4.3.0') { throw 'Invalid EXE FileVersion' }
-          if ($info.ProductVersion -ne '0.4.3') { throw 'Invalid EXE ProductVersion' }
-          if ($info.FileDescription -notlike '*0.4.3*') { throw 'EXE tooltip description lacks version' }
+          if ($info.FileVersion -ne '0.4.4.0') { throw 'Invalid EXE FileVersion' }
+          if ($info.ProductVersion -ne '0.4.4') { throw 'Invalid EXE ProductVersion' }
+          if ($info.FileDescription -notlike '*0.4.4*') { throw 'EXE tooltip description lacks version' }
       - name: Compile GUI child process fixture
         shell: msys2 {0}
         run: |
@@ -82,7 +82,7 @@ jobs:
   release:
     # Explicit one-off publication only when the tested PR is merged under
     # the exact release-marked commit message. Never overwrite old releases.
-    if: "${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && startsWith(github.event.head_commit.message, 'release: 0.4.3') }}"
+    if: "${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && startsWith(github.event.head_commit.message, 'release: 0.4.4') }}"
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -99,29 +99,30 @@ jobs:
           file ConsoleLoader.exe | grep -Fq 'PE32+ executable'
           file ConsoleLoader.exe | grep -Fq 'x86-64'
           sha256sum ConsoleLoader.exe
-      - name: Publish release 0.4.3
+      - name: Publish release 0.4.4
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          if gh release view 0.4.3 >/dev/null 2>&1; then
-            echo "::error::Release 0.4.3 already exists. Refusing overwrite."
+          if gh release view 0.4.4 >/dev/null 2>&1; then
+            echo "::error::Release 0.4.4 already exists. Refusing overwrite."
             exit 1
           fi
           cat > RELEASE_NOTES.md <<'EOF'
-          ## ConsoleLoader 0.4.3
+          ## ConsoleLoader 0.4.4
 
-          - **Auto-copy selection:** title-bar system menu checkbox to copy selected RichEdit text as plain Unicode when finishing selection. Disabled by default.
-          - **Native font picker:** choose font family, point size and style through Windows ChooseFont; applies to existing/future report text while retaining status highlights.
-          - **Grayscale anti-aliasing:** optional title-bar checkbox, now retained after user visual verification. Reduces ClearType RGB fringes on dark backgrounds; uncheck to restore the original Windows font smoothing.
-          - **Persistent settings:** save auto-copy, typeface, size, style and AA preference under HKCU\\Software\\rampageX\\ConsoleLoader. No extra INI or configuration file, no administrator rights required.
-          - **Version details:** Explorer FileVersion 0.4.3.0 and ProductVersion 0.4.3.
-          - Retains 0.4.2 Send To size-argument compatibility and previous startup/close fixes.
+          - **Script Send To shortcut generation:** select one or several `.cmd` / `.bat` files, use a bare ConsoleLoader Send To entry, and create native `.lnk` shortcuts beside each script.
+          - **Shortcut configuration:** each link calls ConsoleLoader with the quoted script path and default `640x480`; working directory is the script's folder. Generating links never executes scripts.
+          - **One-click Send To installer:** the app's title-bar system menu installs a dedicated entry using the explicit `--create-shortcuts` mode; `--install-sendto` is also supported.
+          - **Existing Send To tools preserved:** fixed-argument ConsoleLoader links (such as mediainfo-rust) retain their original behavior. Bare-link detection checks the actual source link and its arguments.
+          - **Safe behavior:** multi-selection, Unicode paths, no overwrite of existing shortcuts, and changing shortcut icons does not alter launch behavior.
+          - **Version details:** FileVersion 0.4.4.0, ProductVersion 0.4.4; previous font, grayscale AA, auto-copy and process handling features remain.
 
-          **Validation:** Windows x64 MSYS2 build; native registry persistence, Unicode selection, font/AA toggle and highlight-preservation checks; Send To argument regressions; process-close regression. Grayscale appearance confirmed by Windows user test.
+          **Validation:** Windows x64 CI; native shortcut target, arguments, workdir and icon-change regressions, end-to-end launch of icon-modified script link, existing MediaInfo Send To regression, Windows version info, Unicode and settings tests, process-close regression.
+
           EOF
-          gh release create 0.4.3 ConsoleLoader.exe \
-            --title "ConsoleLoader 0.4.3" \
+          gh release create 0.4.4 ConsoleLoader.exe \
+            --title "ConsoleLoader 0.4.4" \
             --target "$GITHUB_SHA" \
             --notes-file RELEASE_NOTES.md \
             --latest
