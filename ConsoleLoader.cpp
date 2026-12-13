@@ -286,6 +286,51 @@ static bool IsLinkInSendToFolder(const std::wstring& linkPath,
            CompareStringOrdinal(folder.c_str(), -1, sendTo.c_str(), -1, TRUE) == CSTR_EQUAL;
 }
 
+static bool IsBareConsoleLoaderShortcut(const std::wstring& shortcutPath,
+                                        const std::wstring& ownExe)
+{
+    // Important: an existing SendTo tool may use ConsoleLoader.exe as its
+    // launcher, e.g. "ConsoleLoader.exe mediainfo.exe 650x400". Never steal
+    // those invocations, even when their selected input is also a .cmd/.bat.
+    // Only a .lnk whose target is THIS EXE and whose arguments are empty
+    // enables automatic shortcut creation.
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (FAILED(hr)) return false;
+    bool matches = false;
+    IShellLinkW* link = nullptr;
+    hr = CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
+                          IID_IShellLinkW, reinterpret_cast<void**>(&link));
+    if (SUCCEEDED(hr))
+    {
+        IPersistFile* persisted = nullptr;
+        hr = link->QueryInterface(IID_IPersistFile,
+                                  reinterpret_cast<void**>(&persisted));
+        if (SUCCEEDED(hr))
+        {
+            hr = persisted->Load(shortcutPath.c_str(), STGM_READ);
+            if (SUCCEEDED(hr))
+            {
+                wchar_t target[MAX_PATH]{};
+                wchar_t args[32768]{};
+                WIN32_FIND_DATAW details{};
+                if (SUCCEEDED(link->GetPath(target, MAX_PATH, &details, SLGP_RAWPATH)) &&
+                    SUCCEEDED(link->GetArguments(args, 32768)) && args[0] == L'\0')
+                {
+                    const std::wstring actual = AbsolutePath(target);
+                    const std::wstring expected = AbsolutePath(ownExe);
+                    matches = !actual.empty() && !expected.empty() &&
+                        CompareStringOrdinal(actual.c_str(), -1, expected.c_str(), -1,
+                                             TRUE) == CSTR_EQUAL;
+                }
+            }
+            persisted->Release();
+        }
+        link->Release();
+    }
+    CoUninitialize();
+    return matches;
+}
+
 static bool LaunchedFromSendTo()
 {
     STARTUPINFOW info{};
@@ -293,7 +338,8 @@ static bool LaunchedFromSendTo()
     GetStartupInfoW(&info);
     if ((info.dwFlags & STARTF_TITLEISLINKNAME) == 0 || !info.lpTitle)
         return false;
-    return IsLinkInSendToFolder(info.lpTitle, SendToDirectory());
+    return IsLinkInSendToFolder(info.lpTitle, SendToDirectory()) &&
+           IsBareConsoleLoaderShortcut(info.lpTitle, OwnExecutablePath());
 }
 
 static bool SaveShellShortcut(const std::wstring& linkPath,
@@ -1350,15 +1396,21 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int)
         return result;
     }
 
-    bool allBatch = true;
-    for (int i = 1; i < argc; ++i)
-        if (!IsBatchFile(AbsolutePath(argv[i])))
-            allBatch = false;
-    if (allBatch && LaunchedFromSendTo())
+    if (LaunchedFromSendTo())
     {
-        const int result = HandleShortcutMode(argc, argv, 1);
-        LocalFree(argv);
-        return result;
+        bool allBatch = true;
+        for (int i = 1; i < argc; ++i)
+            if (!IsBatchFile(AbsolutePath(argv[i])))
+            {
+                allBatch = false;
+                break;
+            }
+        if (allBatch)
+        {
+            const int result = HandleShortcutMode(argc, argv, 1);
+            LocalFree(argv);
+            return result;
+        }
     }
 
     int width = 1280, height = 720;
