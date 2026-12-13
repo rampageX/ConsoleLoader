@@ -275,6 +275,17 @@ static bool IsBatchFile(const std::wstring& path)
 // STARTF_TITLEISLINKNAME is set by Explorer when an application was started
 // through a shortcut. Match the actual SendTo folder, not every .lnk launch.
 // The explicit --create-shortcuts mode works if Explorer omits this hint.
+static bool IsLinkInSendToFolder(const std::wstring& linkPath,
+                                 const std::wstring& sendTo)
+{
+    const std::wstring full = AbsolutePath(linkPath);
+    if (full.empty() || sendTo.empty() ||
+        !EndsWithIgnoreCase(full, L".lnk")) return false;
+    const std::wstring folder = ParentDirectory(full);
+    return !folder.empty() &&
+           CompareStringOrdinal(folder.c_str(), -1, sendTo.c_str(), -1, TRUE) == CSTR_EQUAL;
+}
+
 static bool LaunchedFromSendTo()
 {
     STARTUPINFOW info{};
@@ -282,15 +293,7 @@ static bool LaunchedFromSendTo()
     GetStartupInfoW(&info);
     if ((info.dwFlags & STARTF_TITLEISLINKNAME) == 0 || !info.lpTitle)
         return false;
-    std::wstring launchedLink = AbsolutePath(info.lpTitle);
-    std::wstring sendTo = SendToDirectory();
-    if (launchedLink.empty() || sendTo.empty() ||
-        !EndsWithIgnoreCase(launchedLink, L".lnk"))
-        return false;
-
-    const std::wstring folder = ParentDirectory(launchedLink);
-    return !folder.empty() &&
-           CompareStringOrdinal(folder.c_str(), -1, sendTo.c_str(), -1, TRUE) == CSTR_EQUAL;
+    return IsLinkInSendToFolder(info.lpTitle, SendToDirectory());
 }
 
 static bool SaveShellShortcut(const std::wstring& linkPath,
@@ -345,17 +348,23 @@ static bool MakeScriptShortcut(const std::wstring& script,
                             folder, L"Run this script in ConsoleLoader (640x480)");
 }
 
-static bool InstallSendToShortcut(std::wstring& destination)
+static bool InstallSendToShortcutAt(const std::wstring& sendTo,
+                                    const std::wstring& loader,
+                                    std::wstring& destination)
 {
-    const std::wstring loader = OwnExecutablePath();
-    const std::wstring sendTo = SendToDirectory();
     if (loader.empty() || sendTo.empty()) return false;
-    destination = sendTo + L"ConsoleLoader - 创建脚本快捷方式.lnk";
+    const std::wstring folder = sendTo.back() == L'\\' ? sendTo : sendTo + L'\\';
+    destination = folder + L"ConsoleLoader - 创建脚本快捷方式.lnk";
     if (GetFileAttributesW(destination.c_str()) != INVALID_FILE_ATTRIBUTES)
         return true; // Keep the user's existing menu entry unchanged.
     return SaveShellShortcut(destination, loader, L"--create-shortcuts",
                             ParentDirectory(loader),
                             L"Create ConsoleLoader shortcuts beside selected .cmd/.bat files");
+}
+
+static bool InstallSendToShortcut(std::wstring& destination)
+{
+    return InstallSendToShortcutAt(SendToDirectory(), OwnExecutablePath(), destination);
 }
 
 static int HandleShortcutMode(int argc, LPWSTR* argv, int firstScript)
