@@ -46,6 +46,27 @@ static void CheckLink(const std::wstring& linkPath, const std::wstring& target,
     link->Release();
 }
 
+// Emulate Explorer Properties > Shortcut > Change Icon > Apply.
+static void ChangeShortcutIcon(const std::wstring& shortcutPath,
+                               const std::wstring& iconPath, int index)
+{
+    IShellLinkW* link = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
+                                  IID_IShellLinkW, reinterpret_cast<void**>(&link));
+    Require(SUCCEEDED(hr), "Cannot instantiate shell link for icon change");
+    IPersistFile* file = nullptr;
+    hr = link->QueryInterface(IID_IPersistFile, reinterpret_cast<void**>(&file));
+    Require(SUCCEEDED(hr), "Cannot open shell link for icon change");
+    hr = file->Load(shortcutPath.c_str(), STGM_READWRITE);
+    Require(SUCCEEDED(hr), "Cannot load existing shortcut for icon change");
+    hr = link->SetIconLocation(iconPath.c_str(), index);
+    Require(SUCCEEDED(hr), "Cannot change ShellLink icon");
+    hr = file->Save(shortcutPath.c_str(), TRUE);
+    Require(SUCCEEDED(hr), "Cannot persist changed ShellLink icon");
+    file->Release();
+    link->Release();
+}
+
 int wmain()
 {
     HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -131,6 +152,31 @@ int wmain()
         Require(!IsBareConsoleLoaderShortcut(otherLink, loader),
                 "Different executable must not trigger auto shortcut creation");
         puts("PASS: bare SendTo entry identified; preset MediaInfo and other tools preserved");
+
+        // User-reported regression: changing the icon of an auto-generated
+        // script shortcut, a bare SendTo shortcut, or an existing MediaInfo
+        // SendTo launcher must NOT change the meaning of the shortcut.
+        const std::wstring customIcon = foreignExe; // cmd.exe is a valid, different icon source.
+        ChangeShortcutIcon(generatedA, customIcon, 0);
+        CheckLink(generatedA, loader, QuoteWinArg(scriptA) + L" 640x480", root);
+        Require(MakeScriptShortcut(scriptA, loader, generatedA),
+                "Existing custom-icon script shortcut was not preserved");
+        CheckLink(generatedA, loader, QuoteWinArg(scriptA) + L" 640x480", root);
+
+        ChangeShortcutIcon(bareLink, customIcon, 0);
+        Require(IsBareConsoleLoaderShortcut(bareLink, loader),
+                "Changed-icon bare SendTo link was no longer recognized");
+
+        ChangeShortcutIcon(sendToShortcut, customIcon, 0);
+        CheckLink(sendToShortcut, loader, L"--create-shortcuts", ParentDirectory(loader));
+        Require(!IsBareConsoleLoaderShortcut(sendToShortcut, loader),
+                "Changed-icon explicit-mode SendTo link was classified as bare");
+
+        ChangeShortcutIcon(configuredLink, customIcon, 0);
+        CheckLink(configuredLink, loader, mediaInfoArgs, ParentDirectory(loader));
+        Require(!IsBareConsoleLoaderShortcut(configuredLink, loader),
+                "Changed-icon MediaInfo shortcut was incorrectly hijacked");
+        puts("PASS: changing icons preserves target, parameters, working directory and SendTo detection");
 
         DeleteFileW(sendToShortcut.c_str());
         DeleteFileW(bareLink.c_str());
