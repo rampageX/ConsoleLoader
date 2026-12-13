@@ -25,6 +25,15 @@ ConsoleLoader.exe "E:\PotPlayer+\Tools\mediainfo\mediainfo.exe" 650x400 "D:\Vide
 - stdout/stderr output is decoded as UTF-8 when valid, otherwise with the system OEM code page. Windows status lines and numerical latency values are colored.
 - The scroll bar is custom-painted to match Windows light/dark mode.
 
+## Create script shortcuts from Windows Send To
+
+- Press `Win + R`, run `shell:sendto`, then place a **new shortcut directly to ConsoleLoader.exe with no preconfigured arguments** there.
+- Right-click one or more existing `.cmd` / `.bat` files and choose this bare ConsoleLoader entry in **Send to**. It creates a `<script name> (ConsoleLoader).lnk` next to each script, using **640x480** and setting **Start in** to that script's own folder.
+- **Existing Send To utilities are untouched**, including shortcuts whose target looks like `ConsoleLoader.exe mediainfo.exe 650x400`: the automatic shortcut mode checks that the originating Send To link points to ConsoleLoader itself **and has no fixed arguments**.
+- Alternatively, start ConsoleLoader normally, right-click its title bar and select **安装到「发送到」菜单**. This creates a dedicated Send To entry that uses the explicit `--create-shortcuts` mode; it also works if Windows does not expose the originating shortcut path to the application.
+- You can run `ConsoleLoader.exe --create-shortcuts "D:\\Scripts\\job.cmd"` or `ConsoleLoader.exe --install-sendto` manually.
+- Existing shortcut files are **never overwritten**. The selected scripts are **not executed** during shortcut creation. Normal ConsoleLoader windows, Send To tool arguments and all legacy dimensions remain unchanged.
+
 ## Build (MSYS2 UCRT64)
 
 ```sh
