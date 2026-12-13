@@ -59,6 +59,9 @@ int wmain()
     std::wstring fake = root + L"wrong.txt";
     std::wstring generatedA, generatedB, sendToShortcut;
     std::wstring sendTo = root + L"SendTo\\";
+    std::wstring bareLink = sendTo + L"Bare ConsoleLoader.lnk";
+    std::wstring configuredLink = sendTo + L"MediaInfo via ConsoleLoader.lnk";
+    std::wstring otherLink = sendTo + L"Different target.lnk";
     try
     {
         Require(CreateDirectoryW(root.c_str(), nullptr), "CreateDirectory failed");
@@ -100,9 +103,39 @@ int wmain()
                 "Script misidentified as SendTo shortcut");
         Require(!IsLinkInSendToFolder(generatedA, sendTo),
                 "Shortcut in script folder misidentified as SendTo shortcut");
-        puts("PASS: configured SendTo entry, origin identification and idempotence");
+        Require(!IsBareConsoleLoaderShortcut(sendToShortcut, loader),
+                "Installer shortcut has parameters; must not trigger bare auto mode");
+
+        Require(SaveShellShortcut(bareLink, loader, L"", ParentDirectory(loader),
+                                  L"Direct bare ConsoleLoader shortcut"),
+                "Could not save bare loader shortcut");
+        Require(IsBareConsoleLoaderShortcut(bareLink, loader),
+                "Bare ConsoleLoader target was not detected");
+
+        // Protect existing SendTo utilities such as mediainfo-rust: although
+        // they point to ConsoleLoader.exe, fixed arguments make them normal
+        // launchers even when the selected input is another .cmd/.bat.
+        const std::wstring mediaInfoArgs = L"\"E:\\Tools\\mediainfo.exe\" 650x400";
+        Require(SaveShellShortcut(configuredLink, loader, mediaInfoArgs,
+                                  ParentDirectory(loader), L"Run MediaInfo"),
+                "Could not save configured MediaInfo shortcut");
+        Require(!IsBareConsoleLoaderShortcut(configuredLink, loader),
+                "PRESET ARGUMENTS MISDETECTED: MediaInfo SendTo entry was hijacked");
+        CheckLink(configuredLink, loader, mediaInfoArgs, ParentDirectory(loader));
+
+        wchar_t systemDir[MAX_PATH]{};
+        Require(GetSystemDirectoryW(systemDir, MAX_PATH) != 0, "System directory missing");
+        const std::wstring foreignExe = std::wstring(systemDir) + L"\\cmd.exe";
+        Require(SaveShellShortcut(otherLink, foreignExe, L"", ParentDirectory(loader),
+                                  L"Other tool"), "Could not save foreign tool shortcut");
+        Require(!IsBareConsoleLoaderShortcut(otherLink, loader),
+                "Different executable must not trigger auto shortcut creation");
+        puts("PASS: bare SendTo entry identified; preset MediaInfo and other tools preserved");
 
         DeleteFileW(sendToShortcut.c_str());
+        DeleteFileW(bareLink.c_str());
+        DeleteFileW(configuredLink.c_str());
+        DeleteFileW(otherLink.c_str());
         RemoveDirectoryW(sendTo.c_str());
         DeleteFileW(generatedA.c_str());
         DeleteFileW(generatedB.c_str());
@@ -117,6 +150,9 @@ int wmain()
     {
         fprintf(stderr, "FAIL: %s\n", e.what());
         if (!sendToShortcut.empty()) DeleteFileW(sendToShortcut.c_str());
+        DeleteFileW(bareLink.c_str());
+        DeleteFileW(configuredLink.c_str());
+        DeleteFileW(otherLink.c_str());
         RemoveDirectoryW(sendTo.c_str());
         if (!generatedA.empty()) DeleteFileW(generatedA.c_str());
         if (!generatedB.empty()) DeleteFileW(generatedB.c_str());
