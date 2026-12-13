@@ -19,6 +19,35 @@ static void MakeEmptyFile(const std::wstring& path)
     CloseHandle(h);
 }
 
+static void WriteScriptFile(const std::wstring& path)
+{
+    static const char script[] = "@echo off\r\necho ICON_CHANGED_LAUNCHED> \"%~dp0icon_launch_marker.txt\"\r\n";
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                           CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    Require(h != INVALID_HANDLE_VALUE, "Unable to create executable script fixture");
+    DWORD count = 0;
+    const bool ok = WriteFile(h, script, static_cast<DWORD>(sizeof(script) - 1),
+                              &count, nullptr) && count == sizeof(script) - 1;
+    CloseHandle(h);
+    Require(ok, "Unable to populate executable script fixture");
+}
+
+static void LaunchShortcutAndWait(const std::wstring& shortcut, const wchar_t* arguments)
+{
+    SHELLEXECUTEINFOW launch{};
+    launch.cbSize = sizeof(launch);
+    launch.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
+    launch.lpVerb = L"open";
+    launch.lpFile = shortcut.c_str();
+    launch.lpParameters = arguments;
+    launch.nShow = SW_SHOWNORMAL;
+    Require(ShellExecuteExW(&launch) && launch.hProcess,
+            "ShellExecuteEx failed to open icon-modified shortcut");
+    const DWORD status = WaitForSingleObject(launch.hProcess, 15000);
+    CloseHandle(launch.hProcess);
+    Require(status == WAIT_OBJECT_0, "Icon-modified shortcut process did not finish");
+}
+
 static void CheckLink(const std::wstring& linkPath, const std::wstring& target,
                       const std::wstring& arguments, const std::wstring& workingDir)
 {
@@ -77,6 +106,9 @@ int wmain()
                         std::to_wstring(GetCurrentProcessId()) + L"\\";
     std::wstring scriptA = root + L"Demo 影片 & test.cmd";
     std::wstring scriptB = root + L"Second.bAt";
+    std::wstring scriptLaunch = root + L"Run After Icon Change.cmd";
+    std::wstring marker = root + L"icon_launch_marker.txt";
+    std::wstring launchShortcut = root + L"Run After Icon Change (ConsoleLoader).lnk";
     std::wstring fake = root + L"wrong.txt";
     std::wstring generatedA, generatedB, sendToShortcut;
     std::wstring sendTo = root + L"SendTo\\";
@@ -89,6 +121,7 @@ int wmain()
         MakeEmptyFile(scriptA);
         MakeEmptyFile(scriptB);
         MakeEmptyFile(fake);
+        WriteScriptFile(scriptLaunch);
 
         const std::wstring loader = OwnExecutablePath();
         Require(!loader.empty(), "Cannot read executable path");
@@ -178,6 +211,28 @@ int wmain()
                 "Changed-icon MediaInfo shortcut was incorrectly hijacked");
         puts("PASS: changing icons preserves target, parameters, working directory and SendTo detection");
 
+        // End-to-end: launch a real icon-customized script .lnk through the
+        // Windows Shell and check that the BAT actually runs via CL.
+        const std::wstring productionExe = ParentDirectory(loader) + L"ConsoleLoader.exe";
+        Require(GetFileAttributesW(productionExe.c_str()) != INVALID_FILE_ATTRIBUTES,
+                "Production ConsoleLoader.exe missing from test directory");
+        Require(SaveShellShortcut(launchShortcut, productionExe,
+                                 QuoteWinArg(scriptLaunch) + L" 640x480",
+                                 root, L"Real launch with modified icon"),
+                "Cannot create real launch shortcut");
+        ChangeShortcutIcon(launchShortcut, customIcon, 0);
+        CheckLink(launchShortcut, productionExe,
+                  QuoteWinArg(scriptLaunch) + L" 640x480", root);
+        Require(SetEnvironmentVariableW(L"CONSOLELOADER_CI_AUTOCLOSE", L"1"),
+                "Cannot set CI autorun hook");
+        LaunchShortcutAndWait(launchShortcut, nullptr);
+        Require(GetFileAttributesW(marker.c_str()) != INVALID_FILE_ATTRIBUTES,
+                "Edited-icon .lnk launched but script did NOT run through ConsoleLoader");
+        puts("PASS: icon-modified script .lnk launches ConsoleLoader and executes the script");
+
+        DeleteFileW(marker.c_str());
+        DeleteFileW(launchShortcut.c_str());
+        DeleteFileW(scriptLaunch.c_str());
         DeleteFileW(sendToShortcut.c_str());
         DeleteFileW(bareLink.c_str());
         DeleteFileW(configuredLink.c_str());
@@ -196,6 +251,9 @@ int wmain()
     {
         fprintf(stderr, "FAIL: %s\n", e.what());
         if (!sendToShortcut.empty()) DeleteFileW(sendToShortcut.c_str());
+        DeleteFileW(launchShortcut.c_str());
+        DeleteFileW(scriptLaunch.c_str());
+        DeleteFileW(marker.c_str());
         DeleteFileW(bareLink.c_str());
         DeleteFileW(configuredLink.c_str());
         DeleteFileW(otherLink.c_str());
