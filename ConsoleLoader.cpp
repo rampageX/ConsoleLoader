@@ -6,6 +6,8 @@
 #include <string>
 #include <cwctype>
 #include <shellapi.h>
+#include <shlobj.h>
+#include <shobjidl.h>
 #include <algorithm>
 #include <vector>
 #include <limits>
@@ -32,6 +34,7 @@ std::atomic<bool> g_shuttingDown{false};
 #define IDM_AUTO_COPY 0x1F10
 #define IDM_CHOOSE_FONT 0x1F20
 #define IDM_GRAYSCALE_AA 0x1F30
+#define IDM_INSTALL_SENDTO 0x1F40
 #define TIMER_COPY_NOTICE 7
 #define TIMER_CI_CLOSE 8
 #define TIMER_STARTUP_ACTIVATE 9
@@ -217,6 +220,190 @@ static bool CopyClipboard(HWND owner, const std::wstring& data)
     }
     CloseClipboard();
     return true;
+}
+
+
+/* ================= Script shortcuts / Send To (native ShellLink COM) ================= */
+
+static std::wstring AbsolutePath(const std::wstring& input)
+{
+    DWORD needed = GetFullPathNameW(input.c_str(), 0, nullptr, nullptr);
+    if (!needed || needed > 32767) return {};
+    std::wstring full(needed, L'\0');
+    DWORD length = GetFullPathNameW(input.c_str(), needed, &full[0], nullptr);
+    if (!length || length >= needed) return {};
+    full.resize(length);
+    return full;
+}
+
+static std::wstring ParentDirectory(const std::wstring& path)
+{
+    const size_t slash = path.find_last_of(L"\\/");
+    return slash == std::wstring::npos ? std::wstring{} : path.substr(0, slash + 1);
+}
+
+static std::wstring OwnExecutablePath()
+{
+    std::wstring path(32768, L'\0');
+    DWORD count = GetModuleFileNameW(nullptr, &path[0], static_cast<DWORD>(path.size()));
+    if (count == 0 || count >= path.size()) return {};
+    path.resize(count);
+    return path;
+}
+
+static std::wstring SendToDirectory()
+{
+    PWSTR folder = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_SendTo, KF_FLAG_DEFAULT, nullptr, &folder)))
+        return {};
+    std::wstring result = folder ? folder : L"";
+    CoTaskMemFree(folder);
+    if (!result.empty() && result.back() != L'\\') result += L'\\';
+    return result;
+}
+
+static bool IsBatchFile(const std::wstring& path)
+{
+    if (!EndsWithIgnoreCase(path, L".cmd") &&
+        !EndsWithIgnoreCase(path, L".bat"))
+        return false;
+    DWORD attributes = GetFileAttributesW(path.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES &&
+           (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+// STARTF_TITLEISLINKNAME is set by Explorer when an application was started
+// through a shortcut. Match the actual SendTo folder, not every .lnk launch.
+// The explicit --create-shortcuts mode works if Explorer omits this hint.
+static bool LaunchedFromSendTo()
+{
+    STARTUPINFOW info{};
+    info.cb = sizeof(info);
+    GetStartupInfoW(&info);
+    if ((info.dwFlags & STARTF_TITLEISLINKNAME) == 0 || !info.lpTitle)
+        return false;
+    std::wstring launchedLink = AbsolutePath(info.lpTitle);
+    std::wstring sendTo = SendToDirectory();
+    if (launchedLink.empty() || sendTo.empty() ||
+        !EndsWithIgnoreCase(launchedLink, L".lnk"))
+        return false;
+
+    const std::wstring folder = ParentDirectory(launchedLink);
+    return !folder.empty() &&
+           CompareStringOrdinal(folder.c_str(), -1, sendTo.c_str(), -1, TRUE) == CSTR_EQUAL;
+}
+
+static bool SaveShellShortcut(const std::wstring& linkPath,
+                              const std::wstring& target,
+                              const std::wstring& arguments,
+                              const std::wstring& workingDirectory,
+                              const std::wstring& description)
+{
+    // Refuse to overwrite any existing shortcut, including user-customized
+    // ones; calling the SendTo action twice is safe.
+    if (GetFileAttributesW(linkPath.c_str()) != INVALID_FILE_ATTRIBUTES)
+        return false;
+
+    IShellLinkW* link = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
+                                  IID_IShellLinkW, reinterpret_cast<void**>(&link));
+    if (FAILED(hr)) return false;
+    hr = link->SetPath(target.c_str());
+    if (SUCCEEDED(hr)) hr = link->SetArguments(arguments.c_str());
+    if (SUCCEEDED(hr)) hr = link->SetWorkingDirectory(workingDirectory.c_str());
+    if (SUCCEEDED(hr)) hr = link->SetDescription(description.c_str());
+    if (SUCCEEDED(hr)) hr = link->SetIconLocation(target.c_str(), 0);
+    if (SUCCEEDED(hr))
+    {
+        IPersistFile* persist = nullptr;
+        hr = link->QueryInterface(IID_IPersistFile, reinterpret_cast<void**>(&persist));
+        if (SUCCEEDED(hr))
+        {
+            hr = persist->Save(linkPath.c_str(), TRUE);
+            persist->Release();
+        }
+    }
+    link->Release();
+    return SUCCEEDED(hr);
+}
+
+static bool MakeScriptShortcut(const std::wstring& script,
+                               const std::wstring& loader,
+                               std::wstring& output)
+{
+    const std::wstring full = AbsolutePath(script);
+    if (!IsBatchFile(full)) return false;
+    const std::wstring folder = ParentDirectory(full);
+    if (folder.empty()) return false;
+    const size_t slash = full.find_last_of(L"\\/");
+    const std::wstring filename = full.substr(slash + 1);
+    output = folder + filename + L" (ConsoleLoader).lnk";
+    // An existing shortcut is left untouched; never clobber local changes.
+    if (GetFileAttributesW(output.c_str()) != INVALID_FILE_ATTRIBUTES)
+        return true;
+    return SaveShellShortcut(output, loader, QuoteWinArg(full) + L" 640x480",
+                            folder, L"Run this script in ConsoleLoader (640x480)");
+}
+
+static bool InstallSendToShortcut(std::wstring& destination)
+{
+    const std::wstring loader = OwnExecutablePath();
+    const std::wstring sendTo = SendToDirectory();
+    if (loader.empty() || sendTo.empty()) return false;
+    destination = sendTo + L"ConsoleLoader - 创建脚本快捷方式.lnk";
+    if (GetFileAttributesW(destination.c_str()) != INVALID_FILE_ATTRIBUTES)
+        return true; // Keep the user's existing menu entry unchanged.
+    return SaveShellShortcut(destination, loader, L"--create-shortcuts",
+                            ParentDirectory(loader),
+                            L"Create ConsoleLoader shortcuts beside selected .cmd/.bat files");
+}
+
+static int HandleShortcutMode(int argc, LPWSTR* argv, int firstScript)
+{
+    const std::wstring loader = OwnExecutablePath();
+    if (loader.empty() || firstScript >= argc)
+    {
+        MessageBoxW(nullptr, L"请先选中一个或多个 .cmd/.bat 脚本。",
+                    L"ConsoleLoader", MB_ICONWARNING);
+        return 2;
+    }
+
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (FAILED(hr))
+    {
+        MessageBoxW(nullptr, L"无法初始化 Windows 快捷方式组件。",
+                    L"ConsoleLoader", MB_ICONERROR);
+        return 3;
+    }
+    int successes = 0;
+    std::wstring problems;
+    for (int i = firstScript; i < argc; ++i)
+    {
+        std::wstring output;
+        if (MakeScriptShortcut(argv[i], loader, output))
+            ++successes;
+        else
+            problems += std::wstring(argv[i]) + L"\n";
+    }
+    CoUninitialize();
+
+    if (!problems.empty())
+    {
+        std::wstring message = L"以下文件未能创建快捷方式（仅支持现有 .cmd/.bat，"
+                               L"且需有目录写入权限）：\n\n" + problems;
+        MessageBoxW(nullptr, message.c_str(), L"ConsoleLoader", MB_ICONWARNING);
+    }
+    return problems.empty() && successes > 0 ? 0 : 1;
+}
+
+static bool InstallSendToWithCom()
+{
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (FAILED(hr)) return false;
+    std::wstring output;
+    const bool result = InstallSendToShortcut(output);
+    CoUninitialize();
+    return result;
 }
 
 /* ================= 自绘轻量滚动条（明暗主题均不依赖系统皮肤） ================= */
@@ -920,6 +1107,8 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM w, LPARAM l)
             AppendMenuW(systemMenu, MF_STRING, IDM_AUTO_COPY, L"选中后自动复制");
             AppendMenuW(systemMenu, MF_STRING, IDM_CHOOSE_FONT, L"字体与字号...");
             AppendMenuW(systemMenu, MF_STRING, IDM_GRAYSCALE_AA, L"灰度抗锯齿（实验）");
+            AppendMenuW(systemMenu, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(systemMenu, MF_STRING, IDM_INSTALL_SENDTO, L"安装到「发送到」菜单");
         }
         ApplyDarkTitleBar(hWnd);
         ApplyDarkRichEdit(g_hEdit);
@@ -945,6 +1134,15 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM w, LPARAM l)
         break;
 
     case WM_SYSCOMMAND:
+        if ((w & 0xFFF0) == IDM_INSTALL_SENDTO)
+        {
+            const bool installed = InstallSendToWithCom();
+            MessageBoxW(hWnd, installed
+                ? L"「发送到」入口已安装。右键 .cmd/.bat 文件，发送到 ConsoleLoader 即可生成 640x480 快捷方式。"
+                : L"无法创建「发送到」快捷方式，请检查目录权限。",
+                L"ConsoleLoader", installed ? MB_ICONINFORMATION : MB_ICONERROR);
+            return 0;
+        }
         if ((w & 0xFFF0) == IDM_GRAYSCALE_AA)
         {
             g_grayAA = !g_grayAA;
@@ -1116,9 +1314,42 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int)
     {
         if (argv) LocalFree(argv);
         MessageBoxW(nullptr,
-            L"用法: ConsoleLoader.exe \"xxx.cmd\" [430x220]\n也支持目标程序及其参数.",
+            L"用法: ConsoleLoader.exe \"xxx.cmd\" [430x220]\n也支持目标程序及其参数.\n"
+            L"创建脚本快捷方式: ConsoleLoader.exe --create-shortcuts \"xxx.cmd\"\n"
+            L"安装发送到菜单: ConsoleLoader.exe --install-sendto",
             L"ConsoleLoader", MB_ICONINFORMATION);
         return 1;
+    }
+
+    // Dedicated mode is reliable on every Windows version. When launched
+    // from a plain shortcut placed directly inside shell:sendto, Windows
+    // also provides STARTF_TITLEISLINKNAME so the original user workflow
+    // does not need any manually added command-line options.
+    if (_wcsicmp(argv[1], L"--install-sendto") == 0)
+    {
+        const bool ok = InstallSendToWithCom();
+        LocalFree(argv);
+        MessageBoxW(nullptr,
+                    ok ? L"「发送到」快捷方式已安装。" : L"安装失败，请检查用户目录写入权限。",
+                    L"ConsoleLoader", ok ? MB_ICONINFORMATION : MB_ICONERROR);
+        return ok ? 0 : 1;
+    }
+    if (_wcsicmp(argv[1], L"--create-shortcuts") == 0)
+    {
+        const int result = HandleShortcutMode(argc, argv, 2);
+        LocalFree(argv);
+        return result;
+    }
+
+    bool allBatch = true;
+    for (int i = 1; i < argc; ++i)
+        if (!IsBatchFile(AbsolutePath(argv[i])))
+            allBatch = false;
+    if (allBatch && LaunchedFromSendTo())
+    {
+        const int result = HandleShortcutMode(argc, argv, 1);
+        LocalFree(argv);
+        return result;
     }
 
     int width = 1280, height = 720;
