@@ -62,6 +62,13 @@ jobs:
       - name: Verify registry persistence and font/highlight behavior
         shell: pwsh
         run: ./SettingsRegression.exe
+      - name: Build native shortcut regression harness
+        shell: msys2 {0}
+        run: |
+          g++ -std=c++17 -O2 -municode tests/ScriptShortcutsRegression.cpp -o ScriptShortcutsRegression.exe -static-libstdc++ -static-libgcc -lole32 -luuid -lcomctl32 -ldwmapi -lgdi32 -lshell32 -lcomdlg32
+      - name: Verify script shortcuts and Send To compatibility
+        shell: pwsh
+        run: ./ScriptShortcutsRegression.exe
       - name: Verify close-window process cleanup
         shell: pwsh
         run: ./tests/close-regression.ps1
