@@ -81,5 +81,13 @@ Test-Arguments 'sendto-multiple' @('650x400', '{OUT}', $video, $secondVideo) @($
 Test-Arguments 'last-position' @('{OUT}', $video, '650x400') @($video)
 Test-Arguments 'no-size' @('{OUT}', $video) @($video)
 
+# Compact is per invocation: consume only the dimension followed immediately by
+# --compact, never forward either to a script or tool. Compact fits 100px height.
+Test-Arguments 'compact-last-pair' @('{OUT}', $video, '500x100', '--compact') @($video)
+Test-Arguments 'compact-sendto-preset' @('500x100', '--compact', '{OUT}', $video, $secondVideo) @($video, $secondVideo)
+Test-Arguments 'compact-previous-failure' @('553x111', '--compact', '{OUT}', $video) @($video)
+Test-Arguments 'compact-regular-flag' @('{OUT}', $video, '--compact') @($video, '--compact')
+Test-Arguments 'compact-normal-mode' @('{OUT}', '500x100', $video) @('500x100', $video)
+
 # Invalid dimensions are not silently consumed.
 Test-Arguments 'invalid-size' @('{OUT}', '300x150', $video) @('300x150', $video)
