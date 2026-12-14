@@ -6,6 +6,7 @@
 #include <string>
 #include <cwctype>
 #include <shellapi.h>
+#include <windowsx.h>
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <algorithm>
@@ -28,6 +29,8 @@ HANDLE g_hProc = nullptr;
 HANDLE g_hJob  = nullptr;
 HANDLE g_hPipeThread = nullptr;
 std::atomic<bool> g_shuttingDown{false};
+// Startup-only option, never stored in the registry or shared between shortcuts.
+static bool g_compactMode = false;
 
 #define WM_APPEND (WM_APP + 1)
 #define IDM_COPY_SIZE 0x1F00
@@ -149,7 +152,7 @@ static void ActivateStartupWindow(HWND hwnd)
 }
 
 
-static bool ParseWindowSize(const std::wstring& input, int& width, int& height)
+static bool ParseWindowSize(const std::wstring& input, int& width, int& height, int minHeight = 160)
 {
     size_t x = input.find_first_of(L"xX");
     if (x == std::wstring::npos || x == 0 || x + 1 == input.size()) return false;
@@ -160,10 +163,72 @@ static bool ParseWindowSize(const std::wstring& input, int& width, int& height)
     unsigned long w = wcstoul(input.c_str(), &end, 10);
     if (end != input.c_str() + x || w < 320 || w > 8192) return false;
     unsigned long h = wcstoul(input.c_str() + x + 1, &end, 10);
-    if (*end || h < 160 || h > 8192) return false;
+    if (*end || h < static_cast<unsigned long>(minHeight) || h > 8192) return false;
     width = static_cast<int>(w);
     height = static_cast<int>(h);
     return true;
+}
+
+// Keep legacy argument forwarding unchanged unless --compact is written
+// immediately AFTER a valid window size. Example:
+//   ConsoleLoader.exe "script.cmd" 500x100 --compact
+// Compact accepts shorter windows, but is never persisted as a setting.
+struct DisplayOptions
+{
+    int width = 1280;
+    int height = 720;
+    int sizeIndex = -1;
+    int compactIndex = -1;
+    bool compact = false;
+    bool invalidCompactSize = false;
+};
+
+static bool LooksLikeWindowSize(const std::wstring& arg)
+{
+    const size_t separator = arg.find_first_of(L"xX");
+    if (separator == std::wstring::npos || separator == 0 ||
+        separator + 1 >= arg.size()) return false;
+    for (size_t i = 0; i < arg.size(); ++i)
+        if (i != separator && !iswdigit(arg[i])) return false;
+    return true;
+}
+
+static DisplayOptions ParseDisplayOptions(int argc, LPWSTR* argv)
+{
+    DisplayOptions options;
+    for (int i = 3; i < argc; ++i)
+    {
+        if (_wcsicmp(argv[i], L"--compact") != 0) continue;
+        int w = 0, h = 0;
+        if (ParseWindowSize(argv[i - 1], w, h, 80))
+        {
+            options.compact = true;
+            options.compactIndex = i;
+            options.sizeIndex = i - 1;
+            options.width = w;
+            options.height = h;
+            return options;
+        }
+        if (LooksLikeWindowSize(argv[i - 1]))
+        {
+            options.invalidCompactSize = true;
+            return options;
+        }
+    }
+
+    // Original syntax: last argument is size, or size immediately after
+    // target when Explorer's Send To appends selected filenames.
+    int w = 0, h = 0;
+    if (argc >= 3 && ParseWindowSize(argv[argc - 1], w, h))
+        options.sizeIndex = argc - 1;
+    else if (argc >= 3 && ParseWindowSize(argv[2], w, h))
+        options.sizeIndex = 2;
+    if (options.sizeIndex >= 0)
+    {
+        options.width = w;
+        options.height = h;
+    }
+    return options;
 }
 
 static std::wstring QuoteWinArg(const std::wstring& arg)
@@ -518,20 +583,21 @@ static void UpdateScrollLayout()
 
     RECT rc{};
     GetClientRect(g_hWnd, &rc);
+    const int top = g_compactMode ? 12 : 1; // Compact: reserved drag handle strip.
     const int width = (std::max)(0, static_cast<int>(rc.right - rc.left - 2));
-    const int height = (std::max)(0, static_cast<int>(rc.bottom - rc.top - 2));
+    const int height = (std::max)(0, static_cast<int>(rc.bottom - rc.top - top - 1));
     constexpr int barWidth = 12;
 
     // First measure with all available width. A narrower editor could
     // introduce soft-wrapped lines that disappear when the bar is hidden.
-    MoveWindow(g_hEdit, 1, 1, width, height, TRUE);
+    MoveWindow(g_hEdit, 1, top, width, height, TRUE);
     const ScrollMetrics full = GetScrollMetrics(height);
     const bool needBar = height > 0 && width > barWidth && full.maxFirst > 0;
 
     if (needBar)
     {
-        MoveWindow(g_hEdit, 1, 1, width - barWidth, height, TRUE);
-        MoveWindow(g_hScroll, 1 + width - barWidth, 1, barWidth, height, TRUE);
+        MoveWindow(g_hEdit, 1, top, width - barWidth, height, TRUE);
+        MoveWindow(g_hScroll, 1 + width - barWidth, top, barWidth, height, TRUE);
         ShowWindow(g_hScroll, SW_SHOWNOACTIVATE);
         InvalidateRect(g_hScroll, nullptr, FALSE);
     }
@@ -643,6 +709,13 @@ static LRESULT CALLBACK EditSubclassProc(HWND hWnd, UINT msg, WPARAM wParam, LPA
 {
     switch (msg)
     {
+    case WM_KEYDOWN:
+        if (g_compactMode && wParam == VK_ESCAPE)
+        {
+            PostMessageW(g_hWnd, WM_CLOSE, 0, 0);
+            return 0;
+        }
+        break;
     case WM_MOUSEWHEEL:
     {
         // 即使隐藏滚动条，也确保滚轮能滚
@@ -1118,6 +1191,68 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM w, LPARAM l)
 {
     switch (msg)
     {
+    case WM_NCCALCSIZE:
+        if (g_compactMode) return 0; // Full-client borderless rectangle.
+        break;
+
+    case WM_NCHITTEST:
+        if (g_compactMode)
+        {
+            RECT bounds{};
+            GetWindowRect(hWnd, &bounds);
+            const int x = GET_X_LPARAM(l) - bounds.left;
+            const int y = GET_Y_LPARAM(l) - bounds.top;
+            const int w = bounds.right - bounds.left;
+            const int h = bounds.bottom - bounds.top;
+            constexpr int grip = 6;
+            const bool left = x < grip, right = x >= w - grip;
+            const bool top = y < grip, bottom = y >= h - grip;
+            if (left && top) return HTTOPLEFT;
+            if (right && top) return HTTOPRIGHT;
+            if (left && bottom) return HTBOTTOMLEFT;
+            if (right && bottom) return HTBOTTOMRIGHT;
+            if (left) return HTLEFT;
+            if (right) return HTRIGHT;
+            if (top) return HTTOP;
+            if (bottom) return HTBOTTOM;
+            if (y < 12) return HTCAPTION; // Drag by the narrow blank top edge.
+            return HTCLIENT;
+        }
+        break;
+
+    case WM_GETMINMAXINFO:
+        if (g_compactMode)
+        {
+            auto* info = reinterpret_cast<MINMAXINFO*>(l);
+            info->ptMinTrackSize.x = 320;
+            info->ptMinTrackSize.y = 80;
+            return 0;
+        }
+        break;
+
+    case WM_KEYDOWN:
+        if (g_compactMode && w == VK_ESCAPE)
+        {
+            PostMessageW(hWnd, WM_CLOSE, 0, 0);
+            return 0;
+        }
+        break;
+
+    case WM_NCRBUTTONUP:
+        if (g_compactMode && w == HTCAPTION)
+        {
+            HMENU menu = GetSystemMenu(hWnd, FALSE);
+            if (menu)
+            {
+                const UINT command = TrackPopupMenu(menu,
+                    TPM_RETURNCMD | TPM_RIGHTBUTTON, GET_X_LPARAM(l),
+                    GET_Y_LPARAM(l), 0, hWnd, nullptr);
+                if (command) SendMessageW(hWnd, WM_SYSCOMMAND, command, 0);
+            }
+            return 0;
+        }
+        break;
+
     case WM_CREATE:
     {
         LoadSettings();
@@ -1371,7 +1506,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int)
         MessageBoxW(nullptr,
             L"用法: ConsoleLoader.exe \"xxx.cmd\" [430x220]\n也支持目标程序及其参数.\n"
             L"创建脚本快捷方式: ConsoleLoader.exe --create-shortcuts \"xxx.cmd\"\n"
-            L"安装发送到菜单: ConsoleLoader.exe --install-sendto",
+            L"安装发送到菜单: ConsoleLoader.exe --install-sendto\n"
+            L"小窗口: ConsoleLoader.exe \"xxx.cmd\" 500x100 --compact",
             L"ConsoleLoader", MB_ICONINFORMATION);
         return 1;
     }
@@ -1413,29 +1549,24 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int)
         }
     }
 
-    int width = 1280, height = 720;
-    int sizeIndex = -1;
-    int requestedW = 0, requestedH = 0;
-    // The final argument is the original syntax. Windows Explorer's Send To
-    // shortcuts append selected file paths AFTER shortcut arguments, so also
-    // accept the window size immediately after the target executable.
-    // Prefer the final position to preserve existing command lines.
-    if (argc >= 3 && ParseWindowSize(argv[argc - 1], requestedW, requestedH))
-        sizeIndex = argc - 1;
-    else if (argc >= 3 && ParseWindowSize(argv[2], requestedW, requestedH))
-        sizeIndex = 2;
-
-    if (sizeIndex != -1)
+    const DisplayOptions display = ParseDisplayOptions(argc, argv);
+    if (display.invalidCompactSize)
     {
-        width = requestedW;
-        height = requestedH;
+        MessageBoxW(nullptr,
+            L"Compact 模式要求有效的 WIDTHxHEIGHT（宽度 320–8192、高度 80–8192）。\n"
+            L"用法：ConsoleLoader.exe \"script.cmd\" 500x100 --compact",
+            L"ConsoleLoader", MB_ICONWARNING);
+        LocalFree(argv);
+        return 2;
     }
 
+    g_compactMode = display.compact;
+    const int width = display.width, height = display.height;
     std::wstring target = argv[1];
     std::wstring args;
     for (int i = 2; i < argc; ++i)
     {
-        if (i == sizeIndex) continue;
+        if (i == display.sizeIndex || i == display.compactIndex) continue;
         if (!args.empty()) args += L" ";
         args += QuoteWinArg(argv[i]);
     }
@@ -1493,8 +1624,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int)
     }
 
     g_baseTitle = L"ConsoleLoader - " + target;
+    // Compact keeps a resizable native window, but removes all non-client
+    // title-bar pixels. The setting belongs exclusively to this invocation.
+    const DWORD windowStyle = g_compactMode
+        ? (WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX)
+        : WS_OVERLAPPEDWINDOW;
     g_hWnd = CreateWindowW(wc.lpszClassName, g_baseTitle.c_str(),
-            WS_OVERLAPPEDWINDOW, left, top,
+            windowStyle, left, top,
             width, height, nullptr, nullptr, hInst, nullptr);
     if (!g_hWnd) return 1;
 
@@ -1510,6 +1646,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int)
     // WM_SIZE during CreateWindow precedes assignment to g_hWnd.
     // Lay out child controls once the main window handle is available.
     UpdateScrollLayout();
+    if (g_compactMode) SetFocus(g_hEdit);
 
     // Regression-runner hook: GitHub's Windows service desktop cannot
     // enumerate GUI windows from the test process. This environment variable
