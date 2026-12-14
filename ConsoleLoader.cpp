@@ -231,6 +231,13 @@ static DisplayOptions ParseDisplayOptions(int argc, LPWSTR* argv)
     return options;
 }
 
+static DWORD MainWindowStyle(bool compact)
+{
+    return compact
+        ? (WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX)
+        : WS_OVERLAPPEDWINDOW;
+}
+
 static std::wstring QuoteWinArg(const std::wstring& arg)
 {
     if (arg.empty()) return L"\"\"";
@@ -583,7 +590,7 @@ static void UpdateScrollLayout()
 
     RECT rc{};
     GetClientRect(g_hWnd, &rc);
-    const int top = g_compactMode ? 12 : 1; // Compact: reserved drag handle strip.
+    const int top = g_compactMode ? 16 : 1; // Compact: narrow captionless drag strip.
     const int width = (std::max)(0, static_cast<int>(rc.right - rc.left - 2));
     const int height = (std::max)(0, static_cast<int>(rc.bottom - rc.top - top - 1));
     constexpr int barWidth = 12;
@@ -1215,7 +1222,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM w, LPARAM l)
             if (right) return HTRIGHT;
             if (top) return HTTOP;
             if (bottom) return HTBOTTOM;
-            if (y < 12) return HTCAPTION; // Drag by the narrow blank top edge.
+            if (y < 16) return HTCAPTION; // Drag by the narrow blank top edge.
             return HTCLIENT;
         }
         break;
@@ -1626,9 +1633,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int)
     g_baseTitle = L"ConsoleLoader - " + target;
     // Compact keeps a resizable native window, but removes all non-client
     // title-bar pixels. The setting belongs exclusively to this invocation.
-    const DWORD windowStyle = g_compactMode
-        ? (WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX)
-        : WS_OVERLAPPEDWINDOW;
+    const DWORD windowStyle = MainWindowStyle(g_compactMode);
     g_hWnd = CreateWindowW(wc.lpszClassName, g_baseTitle.c_str(),
             windowStyle, left, top,
             width, height, nullptr, nullptr, hInst, nullptr);
