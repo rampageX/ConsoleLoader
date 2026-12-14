@@ -7,6 +7,7 @@ on:
       - feature/window-size-highlight
       - fix/close-process-lifetime-0.4
       - 'fix/**'
+      - 'feature/**'
       - 'experiment/**'
   pull_request:
     branches:
@@ -69,6 +70,13 @@ jobs:
       - name: Verify script shortcuts and Send To compatibility
         shell: pwsh
         run: ./ScriptShortcutsRegression.exe
+      - name: Build compact-mode Win32 regression harness
+        shell: msys2 {0}
+        run: |
+          g++ -std=c++17 -O2 -municode tests/CompactRegression.cpp -o CompactRegression.exe -static-libstdc++ -static-libgcc -lole32 -luuid -lcomctl32 -ldwmapi -lgdi32 -lshell32 -lcomdlg32
+      - name: Verify compact options, resize, drag and Escape
+        shell: pwsh
+        run: ./CompactRegression.exe
       - name: Verify close-window process cleanup
         shell: pwsh
         run: ./tests/close-regression.ps1
